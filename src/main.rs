@@ -1,7 +1,27 @@
 mod alpaca;
 mod config;
 mod strategy;
+
 use anyhow::Result;
+
+async fn shutdown_signal() -> Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate())?;
+        tokio::select! {
+            r = tokio::signal::ctrl_c() => { r?; }
+            _ = sigterm.recv() => {}
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await?;
+        Ok(())
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
@@ -12,12 +32,18 @@ async fn main() -> Result<()> {
     };
     let cfg = config::Config::load()?;
     let delay = std::time::Duration::from_secs(cfg.interval);
-    tracing::info!(mode, dry_run = cfg.dry);
+    tracing::info!(
+        mode,
+        dry_run = cfg.dry,
+        enable_crypto = cfg.enable_crypto,
+        crypto_symbol = %cfg.crypto_symbol,
+        rebalance_threshold_pct = cfg.rebalance_threshold_pct
+    );
     let api = alpaca::Alpaca::new(cfg)?;
     if mode != "--daemon" {
         return strategy::cycle(&api, mode == "--check").await;
     }
-    let stop = tokio::signal::ctrl_c();
+    let stop = shutdown_signal();
     tokio::pin!(stop);
     loop {
         let cycle = strategy::cycle(&api, false);
@@ -29,7 +55,10 @@ async fn main() -> Result<()> {
         if let Err(err) = result {
             tracing::error!(%err);
         }
-        tokio::select! {r=&mut stop=>{r?;break},_=tokio::time::sleep(delay)=>{}}
+        tokio::select! {
+            r = &mut stop => { r?; break },
+            _ = tokio::time::sleep(delay) => {},
+        }
     }
     Ok(())
 }
