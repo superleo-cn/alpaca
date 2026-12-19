@@ -29,6 +29,25 @@ pub struct Position {
     pub symbol: String,
     pub qty: String,
     pub market_value: String,
+    #[serde(default)]
+    pub current_price: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Order {
+    pub symbol: String,
+    pub side: String,
+    #[serde(rename = "type", default)]
+    pub order_type: String,
+    #[serde(default)]
+    pub qty: Option<String>,
+    #[serde(default)]
+    pub notional: Option<String>,
+    #[serde(default)]
+    pub filled_qty: Option<String>,
+    #[serde(default)]
+    pub filled_avg_price: Option<String>,
+    pub status: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -132,6 +151,19 @@ impl Alpaca {
             .await
     }
 
+    pub async fn list_orders(&self, limit: usize) -> Result<Vec<Order>> {
+        let resp = self
+            .http
+            .get(format!("{}/v2/orders", self.cfg.base_url))
+            .query(&[("status", "all"), ("limit", &limit.to_string())])
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Ok(resp)
+    }
+
     pub async fn get_latest_stock_bars(&self, symbols: &[String]) -> Result<LatestBars> {
         let joined = symbols.join(",");
         let resp = self
@@ -185,7 +217,8 @@ impl Alpaca {
     }
 
     // Idempotent paper order submission via client_order_id lookup. Never retry POST blindly.
-    pub async fn submit_order(&self, order: &PaperOrder) -> Result<()> {
+    // Returns true when a new paper order is accepted, false if it was already submitted.
+    pub async fn submit_order(&self, order: &PaperOrder) -> Result<bool> {
         let lookup = self
             .http
             .get(format!(
@@ -201,7 +234,7 @@ impl Alpaca {
                 symbol = %order.symbol,
                 "order already submitted"
             );
-            return Ok(());
+            return Ok(false);
         }
         ensure!(
             lookup.status() == StatusCode::NOT_FOUND,
@@ -256,7 +289,7 @@ impl Alpaca {
             side = order.side.as_str(),
             "paper order accepted"
         );
-        Ok(())
+        Ok(true)
     }
 }
 

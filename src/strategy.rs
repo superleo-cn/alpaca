@@ -3,9 +3,10 @@ use crate::{
         Account, Alpaca, Clock, OrderSide, OrderSize, PaperOrder, Position, normalize_symbol,
     },
     config::TargetWeight,
+    lark::{CardLevel, LarkClient, LarkReport},
 };
 use anyhow::{Context, Result, ensure};
-use chrono::Utc;
+use chrono::{DateTime, FixedOffset, Utc};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone)]
@@ -56,6 +57,22 @@ pub struct SmaSignalReport {
     pub sma_long: f64,
     pub signal: CryptoSignal,
     pub action: Option<CryptoOrderPlan>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AcceptedOrder {
+    pub symbol: String,
+    pub side: OrderSide,
+    pub amount_usd: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct CycleOutcome {
+    pub account: Account,
+    pub clock: Clock,
+    pub positions: Vec<Position>,
+    pub crypto_report: Option<SmaSignalReport>,
+    pub accepted_orders: Vec<AcceptedOrder>,
 }
 
 #[cfg(test)]
@@ -284,11 +301,11 @@ async fn run_equities_rebalance(
     account: &Account,
     clock: &Clock,
     pos_map: &HashMap<String, PositionSnapshot>,
-) -> Result<()> {
+) -> Result<Vec<AcceptedOrder>> {
     let cfg = api.config();
     if !clock.is_open {
         tracing::info!("US equities market closed; skipping equity rebalance");
-        return Ok(());
+        return Ok(Vec::new());
     }
 
     let symbols: Vec<String> = cfg
@@ -310,7 +327,7 @@ async fn run_equities_rebalance(
         );
         if !(0..=900).contains(&age_secs) {
             tracing::warn!(symbol = %symbol, age_secs, close = b.c, "stale IEX bar; skipping equity rebalance");
-            return Ok(());
+            return Ok(Vec::new());
         }
         tracing::info!(symbol = %symbol, close = b.c, age_secs, "equity bar");
     }
@@ -331,10 +348,11 @@ async fn run_equities_rebalance(
             threshold_pct = cfg.rebalance_threshold_pct,
             "US equities within target allocation threshold; no rebalance orders"
         );
-        return Ok(());
+        return Ok(Vec::new());
     }
 
     let market_date = clock.timestamp.date_naive();
+    let mut accepted = Vec::new();
     for c in candidates {
         let allowed = risk_order(
             account,
@@ -365,27 +383,41 @@ async fn run_equities_rebalance(
         if cfg.dry || !allowed {
             continue;
         }
-        api.submit_order(&PaperOrder {
-            symbol: c.symbol,
-            side: c.side,
-            size: c.size,
-            time_in_force: "day",
-            client_order_id,
-        })
-        .await?;
+        if api
+            .submit_order(&PaperOrder {
+                symbol: c.symbol.clone(),
+                side: c.side,
+                size: c.size,
+                time_in_force: "day",
+                client_order_id,
+            })
+            .await?
+        {
+            accepted.push(AcceptedOrder {
+                symbol: c.symbol,
+                side: c.side,
+                amount_usd: c.amount_usd,
+            });
+        }
     }
-    Ok(())
+    Ok(accepted)
 }
 
-async fn run_crypto_module(
+struct CryptoCheck {
+    report: SmaSignalReport,
+    latest_bar_time: DateTime<FixedOffset>,
+    norm_sym: String,
+}
+
+async fn check_crypto_sma(
     api: &Alpaca,
     account: &Account,
     pos_map: &HashMap<String, PositionSnapshot>,
-) -> Result<()> {
+) -> Result<Option<CryptoCheck>> {
     let cfg = api.config();
     if !cfg.enable_crypto {
         tracing::info!("crypto module disabled (ENABLE_CRYPTO=false)");
-        return Ok(());
+        return Ok(None);
     }
 
     let hours_back = (cfg.crypto_sma_long as i64) + 24;
@@ -433,7 +465,25 @@ async fn run_crypto_module(
         "crypto 7x24 check"
     );
 
-    if let Some(plan) = report.action {
+    Ok(Some(CryptoCheck {
+        report,
+        latest_bar_time: latest_bar.t,
+        norm_sym,
+    }))
+}
+
+async fn run_crypto_module(
+    api: &Alpaca,
+    account: &Account,
+    pos_map: &HashMap<String, PositionSnapshot>,
+) -> Result<(Option<SmaSignalReport>, Option<AcceptedOrder>)> {
+    let cfg = api.config();
+    let Some(check) = check_crypto_sma(api, account, pos_map).await? else {
+        return Ok((None, None));
+    };
+
+    let mut accepted = None;
+    if let Some(plan) = check.report.action.clone() {
         let allowed = risk_order(
             account,
             true,
@@ -444,9 +494,9 @@ async fn run_crypto_module(
         )?;
         let client_order_id = format!(
             "crypto-{}-{}-{}",
-            norm_sym.to_ascii_lowercase(),
+            check.norm_sym.to_ascii_lowercase(),
             plan.side.as_str(),
-            latest_bar.t.format("%Y%m%dT%H")
+            check.latest_bar_time.format("%Y%m%dT%H")
         );
         tracing::info!(
             %client_order_id,
@@ -457,21 +507,29 @@ async fn run_crypto_module(
             dry_run = cfg.dry,
             "crypto order candidate"
         );
-        if !cfg.dry && allowed {
-            api.submit_order(&PaperOrder {
+        if !cfg.dry
+            && allowed
+            && api
+                .submit_order(&PaperOrder {
+                    symbol: cfg.crypto_symbol.clone(),
+                    side: plan.side,
+                    size: plan.size,
+                    time_in_force: "gtc",
+                    client_order_id,
+                })
+                .await?
+        {
+            accepted = Some(AcceptedOrder {
                 symbol: cfg.crypto_symbol.clone(),
                 side: plan.side,
-                size: plan.size,
-                time_in_force: "gtc",
-                client_order_id,
-            })
-            .await?;
+                amount_usd: plan.amount_usd,
+            });
         }
     }
-    Ok(())
+    Ok((Some(check.report), accepted))
 }
 
-pub async fn cycle(api: &Alpaca, check: bool) -> Result<()> {
+pub async fn cycle(api: &Alpaca, check: bool) -> Result<CycleOutcome> {
     let (account, clock, positions) =
         tokio::try_join!(api.get_account(), api.get_clock(), api.list_positions())?;
     tracing::info!(
@@ -483,7 +541,13 @@ pub async fn cycle(api: &Alpaca, check: bool) -> Result<()> {
         dry_run = api.config().dry
     );
     if check {
-        return Ok(());
+        return Ok(CycleOutcome {
+            account,
+            clock,
+            positions,
+            crypto_report: None,
+            accepted_orders: Vec::new(),
+        });
     }
 
     let pos_map = build_position_map(&positions);
@@ -495,9 +559,85 @@ pub async fn cycle(api: &Alpaca, check: bool) -> Result<()> {
     if let Err(ref err) = crypto_res {
         tracing::error!(module = "crypto", %err);
     }
-    eq_res?;
-    crypto_res?;
+    let mut accepted_orders = eq_res?;
+    let (crypto_report, crypto_order) = crypto_res?;
+    if let Some(ord) = crypto_order {
+        accepted_orders.push(ord);
+    }
+    Ok(CycleOutcome {
+        account,
+        clock,
+        positions,
+        crypto_report,
+        accepted_orders,
+    })
+}
+
+pub async fn notify_lark_snapshot(api: &Alpaca, lark: &LarkClient) -> Result<()> {
+    ensure!(lark.is_enabled(), "LARK_WEBHOOK_URL is not configured");
+    let (account, clock, positions, orders) = tokio::try_join!(
+        api.get_account(),
+        api.get_clock(),
+        api.list_positions(),
+        api.list_orders(5),
+    )?;
+    let pos_map = build_position_map(&positions);
+    let crypto_report = check_crypto_sma(api, &account, &pos_map)
+        .await?
+        .map(|c| c.report);
+
+    let cfg = api.config();
+    let report = LarkReport {
+        title: "Alpaca Paper 策略巡检报告",
+        level: CardLevel::Summary,
+        dry_run: cfg.dry,
+        crypto_symbol: &cfg.crypto_symbol,
+        sma_short_period: cfg.crypto_sma_short,
+        sma_long_period: cfg.crypto_sma_long,
+        account: Some(&account),
+        clock: Some(&clock),
+        positions: &positions,
+        orders: &orders,
+        crypto_report: crypto_report.as_ref(),
+        event_note: None,
+    };
+    lark.send_report(&report).await?;
+    tracing::info!("Lark notification sent");
     Ok(())
+}
+
+pub async fn send_daemon_lark_report(
+    api: &Alpaca,
+    lark: &LarkClient,
+    title: &str,
+    level: CardLevel,
+    outcome: Option<&CycleOutcome>,
+    event_note: Option<&str>,
+) -> Result<()> {
+    let orders = if outcome.is_some() {
+        api.list_orders(5).await.unwrap_or_else(|err| {
+            tracing::warn!(%err, "failed to fetch recent orders for Lark card");
+            Vec::new()
+        })
+    } else {
+        Vec::new()
+    };
+    let cfg = api.config();
+    let report = LarkReport {
+        title,
+        level,
+        dry_run: cfg.dry,
+        crypto_symbol: &cfg.crypto_symbol,
+        sma_short_period: cfg.crypto_sma_short,
+        sma_long_period: cfg.crypto_sma_long,
+        account: outcome.map(|o| &o.account),
+        clock: outcome.map(|o| &o.clock),
+        positions: outcome.map(|o| o.positions.as_slice()).unwrap_or(&[]),
+        orders: &orders,
+        crypto_report: outcome.and_then(|o| o.crypto_report.as_ref()),
+        event_note,
+    };
+    lark.send_report(&report).await
 }
 
 #[cfg(test)]

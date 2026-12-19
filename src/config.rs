@@ -5,6 +5,7 @@ pub const PAPER_HOST: &str = "paper-api.alpaca.markets";
 pub const PAPER: &str = "https://paper-api.alpaca.markets";
 pub const DATA: &str = "https://data.alpaca.markets";
 pub const DEFAULT_EQUITY_TARGETS: &str = "SGOV:70,SPY:20,QQQ:10";
+pub const DEFAULT_LARK_REPORT_INTERVAL_SECS: u64 = 28_800;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TargetWeight {
@@ -28,6 +29,8 @@ pub struct Config {
     pub crypto_symbol: String,
     pub crypto_sma_short: usize,
     pub crypto_sma_long: usize,
+    pub lark_webhook_url: Option<String>,
+    pub lark_report_interval_secs: u64,
 }
 
 fn value(name: &str, default: &str) -> Result<String> {
@@ -87,6 +90,23 @@ impl Config {
             &value("APCA_BASE_URL", PAPER)?,
             &value("APCA_DATA_URL", DATA)?,
         )?;
+        let lark_raw = value("LARK_WEBHOOK_URL", "")?;
+        let lark_trimmed = lark_raw.trim();
+        let lark_webhook_url = if lark_trimmed.is_empty() {
+            None
+        } else {
+            ensure!(
+                lark_trimmed.starts_with("https://"),
+                "LARK_WEBHOOK_URL must use https://"
+            );
+            Some(lark_trimmed.to_string())
+        };
+        let lark_interval_raw = value("LARK_REPORT_INTERVAL_SECS", "28800")?;
+        let lark_report_interval_secs = if lark_interval_raw.trim().is_empty() {
+            DEFAULT_LARK_REPORT_INTERVAL_SECS
+        } else {
+            lark_interval_raw.trim().parse()?
+        };
         let c = Self {
             key: env::var("APCA_API_KEY_ID")?,
             secret: env::var("APCA_API_SECRET_KEY")?,
@@ -107,6 +127,8 @@ impl Config {
                 .to_ascii_uppercase(),
             crypto_sma_short: value("CRYPTO_SMA_SHORT", "12")?.parse()?,
             crypto_sma_long: value("CRYPTO_SMA_LONG", "48")?.parse()?,
+            lark_webhook_url,
+            lark_report_interval_secs,
         };
         ensure!(
             !c.key.trim().is_empty() && !c.secret.trim().is_empty(),
@@ -130,6 +152,10 @@ impl Config {
         ensure!(
             c.crypto_sma_short > 0 && c.crypto_sma_short < c.crypto_sma_long,
             "CRYPTO_SMA_SHORT must be > 0 and < CRYPTO_SMA_LONG"
+        );
+        ensure!(
+            (60..=604_800).contains(&c.lark_report_interval_secs),
+            "LARK_REPORT_INTERVAL_SECS must be between 60 and 604800"
         );
         Ok(c)
     }
