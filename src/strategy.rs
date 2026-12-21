@@ -129,15 +129,18 @@ pub fn risk_order(
     let equity = a.equity.parse::<f64>()?;
     let previous = a.last_equity.parse::<f64>()?;
     let cash = a.cash.parse::<f64>()?;
-    let base_ok = [equity, previous, amount, max, loss]
+    let loss_ok = previous <= 0.0 || (previous - equity < loss);
+    let base_ok = [equity, amount, max, loss]
         .iter()
         .all(|n| n.is_finite() && *n > 0.)
+        && previous.is_finite()
+        && previous >= 0.0
         && cash.is_finite()
         && open
         && !a.trading_blocked
         && a.status == "ACTIVE"
         && amount <= max
-        && previous - equity < loss;
+        && loss_ok;
     if !base_ok || !require_cash {
         return Ok(base_ok);
     }
@@ -895,6 +898,13 @@ mod tests {
         bp_limited.non_marginable_buying_power = Some("1000".into());
         assert!(!risk_order(&bp_limited, true, 5000., 15000., 3000., true).unwrap());
         assert!(risk_order(&bp_limited, true, 1000., 15000., 3000., true).unwrap());
+
+        // Alpaca Paper accounts without prior close report last_equity="0"
+        let mut zero_prev = account();
+        zero_prev.equity = "100000".into();
+        zero_prev.last_equity = "0".into();
+        zero_prev.cash = "100000".into();
+        assert!(risk_order(&zero_prev, true, 9000., 15000., 3000., true).unwrap());
     }
 
     #[test]
