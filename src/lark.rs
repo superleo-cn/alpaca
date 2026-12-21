@@ -1,5 +1,6 @@
 use crate::{
     alpaca::{Account, Clock, Order, Position},
+    config::TargetWeight,
     strategy::SmaSignalReport,
 };
 use anyhow::{Context, Result, bail};
@@ -30,14 +31,16 @@ pub struct LarkReport<'a> {
     pub title: &'a str,
     pub level: CardLevel,
     pub dry_run: bool,
-    pub crypto_symbol: &'a str,
+    pub equity_targets: &'a [TargetWeight],
+    pub crypto_targets: &'a [TargetWeight],
     pub sma_short_period: usize,
     pub sma_long_period: usize,
+    pub crypto_base_allocation_pct: f64,
     pub account: Option<&'a Account>,
     pub clock: Option<&'a Clock>,
     pub positions: &'a [Position],
     pub orders: &'a [Order],
-    pub crypto_report: Option<&'a SmaSignalReport>,
+    pub crypto_reports: &'a [SmaSignalReport],
     pub event_note: Option<&'a str>,
 }
 
@@ -134,6 +137,17 @@ fn format_qty(raw: &str) -> String {
     trimmed.to_string()
 }
 
+fn format_targets(targets: &[TargetWeight]) -> String {
+    if targets.is_empty() {
+        return "无".to_string();
+    }
+    targets
+        .iter()
+        .map(|t| format!("{} {:.0}%", t.symbol, t.weight_pct))
+        .collect::<Vec<_>>()
+        .join(" / ")
+}
+
 fn build_kpi_column(label: &str, value: &str) -> Value {
     json!({
         "tag": "column",
@@ -225,6 +239,11 @@ pub fn build_card_payload(report: &LarkReport<'_>) -> Value {
         ]
     }));
 
+    let equity_val = report
+        .account
+        .and_then(|a| a.equity.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0);
+
     let mut rows = Vec::new();
     for p in report.positions {
         let price = p
@@ -232,12 +251,19 @@ pub fn build_card_payload(report: &LarkReport<'_>) -> Value {
             .as_deref()
             .map(format_money)
             .unwrap_or_else(|| "-".to_string());
+        let mv_str = format_money(&p.market_value);
+        let status_or_value = match (equity_val, p.market_value.parse::<f64>().ok()) {
+            (Some(eq), Some(mv)) if mv.is_finite() => {
+                format!("{mv_str} ({:.1}%)", (mv / eq) * 100.0)
+            }
+            _ => mv_str,
+        };
         rows.push(json!({
             "symbol": p.symbol,
             "side_or_type": "HOLDING",
             "qty": format_qty(&p.qty),
             "price": price,
-            "status_or_value": format_money(&p.market_value),
+            "status_or_value": status_or_value,
         }));
     }
 
@@ -270,11 +296,11 @@ pub fn build_card_payload(report: &LarkReport<'_>) -> Value {
         }));
     }
 
-    if let Some(sma) = report.crypto_report {
+    for sma in report.crypto_reports {
         rows.push(json!({
-            "symbol": report.crypto_symbol,
+            "symbol": sma.symbol,
             "side_or_type": format!("SMA{}/{}", report.sma_short_period, report.sma_long_period),
-            "qty": sma.signal.as_str(),
+            "qty": format!("{} ({:.0}%)", sma.signal.as_str(), sma.effective_target_pct),
             "price": format!("${:.2}", sma.price),
             "status_or_value": format!("{:.0} vs {:.0}", sma.sma_short, sma.sma_long),
         }));
@@ -292,7 +318,7 @@ pub fn build_card_payload(report: &LarkReport<'_>) -> Value {
 
     elements.push(json!({
         "tag": "table",
-        "page_size": 10,
+        "page_size": 15,
         "row_height": "low",
         "header_style": {
             "background_style": "grey",
@@ -344,22 +370,44 @@ pub fn build_card_payload(report: &LarkReport<'_>) -> Value {
         Some(_) => "休市 (Closed)",
         None => "未知 (Unavailable)",
     };
-    let crypto_line = match report.crypto_report {
-        Some(sma) => format!(
-            "{} `${:.2}` | SMA{} `{:.2}` vs SMA{} `{:.2}` | 信号 `{}`",
-            report.crypto_symbol,
-            sma.price,
-            report.sma_short_period,
-            sma.sma_short,
-            report.sma_long_period,
-            sma.sma_long,
-            sma.signal.as_str()
-        ),
-        None => format!("{} 指标未启用或暂不可用", report.crypto_symbol),
+    let eq_summary = format_targets(report.equity_targets);
+    let crypto_summary = if report.crypto_reports.is_empty() {
+        format!(
+            "目标 `{}` (底仓 {:.0}%) | 指标暂不可用或未启用",
+            format_targets(report.crypto_targets),
+            report.crypto_base_allocation_pct
+        )
+    } else {
+        report
+            .crypto_reports
+            .iter()
+            .map(|sma| {
+                let regime = if sma.sma_short > sma.sma_long {
+                    "趋势满配"
+                } else {
+                    "核心底仓"
+                };
+                format!(
+                    "{} `${:.2}` | SMA{} `{:.2}` vs SMA{} `{:.2}` | {} 目标 `{:.0}%` (当前 `{:.1}%`, 满配 `{:.0}%`) | `{}`",
+                    sma.symbol,
+                    sma.price,
+                    report.sma_short_period,
+                    sma.sma_short,
+                    report.sma_long_period,
+                    sma.sma_long,
+                    regime,
+                    sma.effective_target_pct,
+                    sma.current_pct,
+                    sma.full_target_pct,
+                    sma.signal.as_str()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
     };
     elements.push(json!({
         "tag": "markdown",
-        "content": format!("**美股市场**：{market_status}\n**加密趋势**：{crypto_line}")
+        "content": format!("**美股市场**：{market_status} | 目标：{eq_summary}\n**加密趋势**：\n{crypto_summary}")
     }));
 
     json!({
@@ -408,6 +456,8 @@ mod tests {
             equity: "100250.50".into(),
             last_equity: "100000.00".into(),
             cash: "12500.75".into(),
+            buying_power: Some("112500.75".into()),
+            non_marginable_buying_power: Some("12500.75".into()),
             trading_blocked: false,
             status: "ACTIVE".into(),
         }
@@ -421,44 +471,101 @@ mod tests {
     }
 
     #[test]
-    fn card_payload_uses_schema_2_and_root_table() {
+    fn card_payload_uses_schema_2_and_root_table_for_multi_asset_and_crypto() {
         let account = sample_account();
         let clock = sample_clock();
-        let positions = vec![Position {
-            symbol: "SGOV".into(),
-            qty: "70".into(),
-            market_value: "7010.50".into(),
-            current_price: Some("100.15".into()),
-        }];
+        let eq_targets = vec![
+            TargetWeight {
+                symbol: "SPY".into(),
+                weight_pct: 35.0,
+            },
+            TargetWeight {
+                symbol: "QQQ".into(),
+                weight_pct: 25.0,
+            },
+            TargetWeight {
+                symbol: "SGOV".into(),
+                weight_pct: 15.0,
+            },
+        ];
+        let cr_targets = vec![
+            TargetWeight {
+                symbol: "BTC/USD".into(),
+                weight_pct: 15.0,
+            },
+            TargetWeight {
+                symbol: "ETH/USD".into(),
+                weight_pct: 10.0,
+            },
+        ];
+        let positions = vec![
+            Position {
+                symbol: "SPY".into(),
+                qty: "60".into(),
+                market_value: "35000.00".into(),
+                current_price: Some("583.33".into()),
+            },
+            Position {
+                symbol: "QQQ".into(),
+                qty: "50".into(),
+                market_value: "25000.00".into(),
+                current_price: Some("500.00".into()),
+            },
+            Position {
+                symbol: "SGOV".into(),
+                qty: "150".into(),
+                market_value: "15000.00".into(),
+                current_price: Some("100.00".into()),
+            },
+        ];
         let orders = vec![Order {
-            symbol: "SGOV".into(),
+            symbol: "BTC/USD".into(),
             side: "buy".into(),
             order_type: "market".into(),
-            qty: Some("0.25".into()),
-            notional: Some("25".into()),
-            filled_qty: Some("0.2496".into()),
-            filled_avg_price: Some("100.15".into()),
+            qty: None,
+            notional: Some("9000".into()),
+            filled_qty: Some("0.197".into()),
+            filled_avg_price: Some("45685.27".into()),
             status: "filled".into(),
         }];
-        let sma = SmaSignalReport {
-            price: 97123.45,
-            sma_short: 97000.12,
-            sma_long: 96500.34,
-            signal: CryptoSignal::Hold,
-            action: None,
-        };
+        let crypto_reports = vec![
+            SmaSignalReport {
+                symbol: "BTC/USD".into(),
+                price: 45534.55,
+                sma_short: 45880.09,
+                sma_long: 46565.01,
+                full_target_pct: 15.0,
+                effective_target_pct: 9.0,
+                current_pct: 9.0,
+                signal: CryptoSignal::Hold,
+                action: None,
+            },
+            SmaSignalReport {
+                symbol: "ETH/USD".into(),
+                price: 2550.00,
+                sma_short: 2580.00,
+                sma_long: 2520.00,
+                full_target_pct: 10.0,
+                effective_target_pct: 10.0,
+                current_pct: 10.0,
+                signal: CryptoSignal::Hold,
+                action: None,
+            },
+        ];
         let report = LarkReport {
             title: "Alpaca Paper 策略巡检报告",
             level: CardLevel::Summary,
             dry_run: false,
-            crypto_symbol: "BTC/USD",
+            equity_targets: &eq_targets,
+            crypto_targets: &cr_targets,
             sma_short_period: 12,
             sma_long_period: 48,
+            crypto_base_allocation_pct: 60.0,
             account: Some(&account),
             clock: Some(&clock),
             positions: &positions,
             orders: &orders,
-            crypto_report: Some(&sma),
+            crypto_reports: &crypto_reports,
             event_note: None,
         };
 
@@ -484,12 +591,16 @@ mod tests {
         assert_eq!(table["header_style"]["bold"], true);
 
         let rows = table["rows"].as_array().expect("table rows");
-        assert_eq!(rows.len(), 3);
-        assert_eq!(rows[0]["symbol"], "SGOV");
-        assert_eq!(rows[0]["side_or_type"], "HOLDING");
-        assert_eq!(rows[1]["side_or_type"], "ORDER BUY");
-        assert_eq!(rows[2]["symbol"], "BTC/USD");
-        assert_eq!(rows[2]["side_or_type"], "SMA12/48");
+        // 3 equity positions + 1 order + 2 crypto SMA rows = 6 rows
+        assert_eq!(rows.len(), 6);
+        assert_eq!(rows[0]["symbol"], "SPY");
+        assert_eq!(rows[1]["symbol"], "QQQ");
+        assert_eq!(rows[2]["symbol"], "SGOV");
+        assert_eq!(rows[3]["side_or_type"], "ORDER BUY");
+        assert_eq!(rows[4]["symbol"], "BTC/USD");
+        assert_eq!(rows[4]["side_or_type"], "SMA12/48");
+        assert_eq!(rows[5]["symbol"], "ETH/USD");
+        assert_eq!(rows[5]["side_or_type"], "SMA12/48");
     }
 
     #[test]

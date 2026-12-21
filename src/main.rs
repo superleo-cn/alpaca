@@ -42,12 +42,28 @@ async fn main() -> Result<()> {
     let delay = Duration::from_secs(cfg.interval);
     let report_interval = Duration::from_secs(cfg.lark_report_interval_secs);
     let lark = lark::LarkClient::new(cfg.lark_webhook_url.clone())?;
+    let eq_desc: Vec<String> = cfg
+        .equity_targets
+        .iter()
+        .map(|t| format!("{}:{:.0}", t.symbol, t.weight_pct))
+        .collect();
+    let cr_desc: Vec<String> = cfg
+        .crypto_targets
+        .iter()
+        .map(|t| format!("{}:{:.0}", t.symbol, t.weight_pct))
+        .collect();
     tracing::info!(
         mode,
         dry_run = cfg.dry,
-        enable_crypto = cfg.enable_crypto,
-        crypto_symbol = %cfg.crypto_symbol,
+        max_order_usd = cfg.max,
+        max_daily_loss_usd = cfg.loss,
+        poll_interval_secs = cfg.interval,
         rebalance_threshold_pct = cfg.rebalance_threshold_pct,
+        buying_power_buffer_pct = cfg.buying_power_buffer_pct,
+        equity_targets = %eq_desc.join(","),
+        enable_crypto = cfg.enable_crypto,
+        crypto_targets = %cr_desc.join(","),
+        crypto_base_allocation_pct = cfg.crypto_base_allocation_pct,
         lark_enabled = lark.is_enabled(),
         lark_report_interval_secs = cfg.lark_report_interval_secs
     );

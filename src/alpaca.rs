@@ -14,6 +14,10 @@ pub struct Account {
     pub equity: String,
     pub last_equity: String,
     pub cash: String,
+    #[serde(default)]
+    pub buying_power: Option<String>,
+    #[serde(default)]
+    pub non_marginable_buying_power: Option<String>,
     pub trading_blocked: bool,
     pub status: String,
 }
@@ -156,6 +160,19 @@ impl Alpaca {
             .http
             .get(format!("{}/v2/orders", self.cfg.base_url))
             .query(&[("status", "all"), ("limit", &limit.to_string())])
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Ok(resp)
+    }
+
+    pub async fn list_open_orders(&self) -> Result<Vec<Order>> {
+        let resp = self
+            .http
+            .get(format!("{}/v2/orders", self.cfg.base_url))
+            .query(&[("status", "open"), ("limit", "100")])
             .send()
             .await?
             .error_for_status()?

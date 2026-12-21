@@ -1,13 +1,13 @@
 use crate::{
     alpaca::{
-        Account, Alpaca, Clock, OrderSide, OrderSize, PaperOrder, Position, normalize_symbol,
+        Account, Alpaca, Clock, Order, OrderSide, OrderSize, PaperOrder, Position, normalize_symbol,
     },
     config::TargetWeight,
     lark::{CardLevel, LarkClient, LarkReport},
 };
 use anyhow::{Context, Result, ensure};
-use chrono::{DateTime, FixedOffset, Utc};
-use std::collections::HashMap;
+use chrono::{DateTime, Utc};
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone)]
 pub struct PositionSnapshot {
@@ -52,9 +52,13 @@ pub struct CryptoOrderPlan {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SmaSignalReport {
+    pub symbol: String,
     pub price: f64,
     pub sma_short: f64,
     pub sma_long: f64,
+    pub full_target_pct: f64,
+    pub effective_target_pct: f64,
+    pub current_pct: f64,
     pub signal: CryptoSignal,
     pub action: Option<CryptoOrderPlan>,
 }
@@ -71,8 +75,42 @@ pub struct CycleOutcome {
     pub account: Account,
     pub clock: Clock,
     pub positions: Vec<Position>,
-    pub crypto_report: Option<SmaSignalReport>,
+    pub crypto_reports: Vec<SmaSignalReport>,
     pub accepted_orders: Vec<AcceptedOrder>,
+}
+
+pub fn order_bucket(now_utc: DateTime<Utc>, interval_secs: u64) -> i64 {
+    let step = interval_secs.max(60) as i64;
+    now_utc.timestamp().div_euclid(step)
+}
+
+pub fn effective_spendable_buying_power(account: &Account, buffer_pct: f64) -> Result<f64> {
+    let equity = account.equity.parse::<f64>()?;
+    let cash = account.cash.parse::<f64>()?;
+    ensure!(
+        equity.is_finite() && equity > 0.0,
+        "invalid equity {equity}"
+    );
+    ensure!(cash.is_finite(), "invalid cash {cash}");
+    ensure!(
+        buffer_pct.is_finite() && (0.0..=20.0).contains(&buffer_pct),
+        "invalid buffer_pct {buffer_pct}"
+    );
+
+    let mut bp = cash.max(0.0);
+    if let Some(raw) = &account.buying_power {
+        let v = raw.parse::<f64>()?;
+        ensure!(v.is_finite(), "invalid buying_power {v}");
+        bp = bp.min(v.max(0.0));
+    }
+    if let Some(raw) = &account.non_marginable_buying_power {
+        let v = raw.parse::<f64>()?;
+        ensure!(v.is_finite(), "invalid non_marginable_buying_power {v}");
+        bp = bp.min(v.max(0.0));
+    }
+
+    let buffer_usd = equity * (buffer_pct / 100.0);
+    Ok((bp - buffer_usd).max(0.0))
 }
 
 #[cfg(test)]
@@ -95,20 +133,93 @@ pub fn risk_order(
         .iter()
         .all(|n| n.is_finite() && *n > 0.)
         && cash.is_finite()
-        && cash >= 0.
         && open
         && !a.trading_blocked
         && a.status == "ACTIVE"
         && amount <= max
         && previous - equity < loss;
-    Ok(base_ok && (!require_cash || (cash > 0. && amount <= cash)))
+    if !base_ok || !require_cash {
+        return Ok(base_ok);
+    }
+    let mut bp_ok = cash > 0. && amount <= cash;
+    if let Some(raw) = &a.buying_power {
+        let bp = raw.parse::<f64>()?;
+        bp_ok &= bp.is_finite() && amount <= bp;
+    }
+    if let Some(raw) = &a.non_marginable_buying_power {
+        let nmbp = raw.parse::<f64>()?;
+        bp_ok &= nmbp.is_finite() && amount <= nmbp;
+    }
+    Ok(bp_ok)
+}
+
+fn min_order_usd(equity: f64, max_order_usd: f64) -> f64 {
+    (equity * 0.00025).clamp(1.0, 25.0).min(max_order_usd)
+}
+
+fn plan_single_target(
+    symbol: &str,
+    target_pct: f64,
+    equity: f64,
+    pos: Option<&PositionSnapshot>,
+    threshold_pct: f64,
+    max_order_usd: f64,
+) -> Option<RebalanceCandidate> {
+    let current_usd = pos.map(|p| p.market_value).unwrap_or(0.0).max(0.0);
+    let target_usd = equity * (target_pct / 100.0);
+    let current_pct = (current_usd / equity) * 100.0;
+    let drift_pct = current_pct - target_pct;
+
+    if drift_pct.abs() < threshold_pct {
+        return None;
+    }
+
+    let min_usd = min_order_usd(equity, max_order_usd);
+    if drift_pct > 0.0 {
+        let raw_usd = (current_usd - target_usd)
+            .min(max_order_usd)
+            .min(current_usd);
+        if raw_usd < min_usd {
+            return None;
+        }
+        let size = match pos {
+            Some(p) if raw_usd >= current_usd - 0.01 && !p.qty.trim().is_empty() => {
+                OrderSize::Qty(p.qty.clone())
+            }
+            _ => OrderSize::Notional(raw_usd),
+        };
+        Some(RebalanceCandidate {
+            symbol: symbol.to_string(),
+            side: OrderSide::Sell,
+            amount_usd: raw_usd,
+            size,
+            current_pct,
+            target_pct,
+            drift_pct,
+        })
+    } else {
+        let desired_usd = (target_usd - current_usd).min(max_order_usd);
+        if desired_usd < min_usd {
+            return None;
+        }
+        Some(RebalanceCandidate {
+            symbol: symbol.to_string(),
+            side: OrderSide::Buy,
+            amount_usd: desired_usd,
+            size: OrderSize::Notional(desired_usd),
+            current_pct,
+            target_pct,
+            drift_pct,
+        })
+    }
 }
 
 pub fn plan_rebalance(
     equity: f64,
-    cash: f64,
+    spendable_bp: f64,
     targets: &[TargetWeight],
     positions: &HashMap<String, PositionSnapshot>,
+    open_order_symbols: &HashSet<String>,
     threshold_pct: f64,
     max_order_usd: f64,
 ) -> Result<Vec<RebalanceCandidate>> {
@@ -116,7 +227,10 @@ pub fn plan_rebalance(
         equity.is_finite() && equity > 0.0,
         "invalid equity {equity}"
     );
-    ensure!(cash.is_finite() && cash >= 0.0, "invalid cash {cash}");
+    ensure!(
+        spendable_bp.is_finite() && spendable_bp >= 0.0,
+        "invalid spendable_bp {spendable_bp}"
+    );
     ensure!(
         threshold_pct.is_finite()
             && threshold_pct > 0.0
@@ -125,64 +239,40 @@ pub fn plan_rebalance(
         "invalid threshold or max_order_usd"
     );
 
+    let min_usd = min_order_usd(equity, max_order_usd);
     let mut sells = Vec::new();
-    let mut buy_deltas = Vec::new();
+    let mut buys_raw = Vec::new();
 
     for target in targets {
-        let pos = positions.get(&target.symbol);
-        let current_usd = pos.map(|p| p.market_value).unwrap_or(0.0).max(0.0);
-        let target_usd = equity * (target.weight_pct / 100.0);
-        let current_pct = (current_usd / equity) * 100.0;
-        let drift_pct = current_pct - target.weight_pct;
-
-        if drift_pct.abs() < threshold_pct {
+        let norm_sym = normalize_symbol(&target.symbol);
+        if open_order_symbols.contains(&norm_sym) {
             continue;
         }
-
-        if drift_pct > 0.0 {
-            let raw_usd = (current_usd - target_usd)
-                .min(max_order_usd)
-                .min(current_usd);
-            if raw_usd >= 1.0 {
-                let size = match pos {
-                    Some(p) if raw_usd >= current_usd - 0.01 && !p.qty.trim().is_empty() => {
-                        OrderSize::Qty(p.qty.clone())
-                    }
-                    _ => OrderSize::Notional(raw_usd),
-                };
-                sells.push(RebalanceCandidate {
-                    symbol: target.symbol.clone(),
-                    side: OrderSide::Sell,
-                    amount_usd: raw_usd,
-                    size,
-                    current_pct,
-                    target_pct: target.weight_pct,
-                    drift_pct,
-                });
-            }
-        } else {
-            let desired_usd = (target_usd - current_usd).min(max_order_usd);
-            if desired_usd >= 1.0 {
-                buy_deltas.push((target, current_pct, drift_pct, desired_usd));
+        let pos = positions.get(&norm_sym);
+        if let Some(candidate) = plan_single_target(
+            &target.symbol,
+            target.weight_pct,
+            equity,
+            pos,
+            threshold_pct,
+            max_order_usd,
+        ) {
+            match candidate.side {
+                OrderSide::Sell => sells.push(candidate),
+                OrderSide::Buy => buys_raw.push(candidate),
             }
         }
     }
 
-    let mut remaining_cash = cash;
+    let mut remaining_bp = spendable_bp;
     let mut buys = Vec::new();
-    for (target, current_pct, drift_pct, desired_usd) in buy_deltas {
-        let bounded = desired_usd.min(remaining_cash);
-        if bounded >= 1.0 {
-            remaining_cash -= bounded;
-            buys.push(RebalanceCandidate {
-                symbol: target.symbol.clone(),
-                side: OrderSide::Buy,
-                amount_usd: bounded,
-                size: OrderSize::Notional(bounded),
-                current_pct,
-                target_pct: target.weight_pct,
-                drift_pct,
-            });
+    for mut b in buys_raw {
+        let bounded = b.amount_usd.min(remaining_bp);
+        if bounded >= min_usd {
+            remaining_bp -= bounded;
+            b.amount_usd = bounded;
+            b.size = OrderSize::Notional(bounded);
+            buys.push(b);
         }
     }
 
@@ -205,23 +295,42 @@ pub fn sma(values: &[f64], period: usize) -> Result<f64> {
     Ok(slice.iter().sum::<f64>() / period as f64)
 }
 
-pub fn evaluate_crypto_sma(
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_crypto_target(
+    symbol: &str,
     closes: &[f64],
     short_period: usize,
     long_period: usize,
-    position_usd: f64,
-    position_qty: &str,
+    full_target_pct: f64,
+    core_ratio_pct: f64,
+    equity: f64,
+    pos: Option<&PositionSnapshot>,
+    has_open_order: bool,
+    threshold_pct: f64,
     max_order_usd: f64,
-    cash: f64,
+    remaining_bp: &mut f64,
 ) -> Result<SmaSignalReport> {
     ensure!(
         short_period > 0 && short_period < long_period,
         "invalid SMA periods {short_period}/{long_period}"
     );
     ensure!(
-        position_usd.is_finite() && position_usd >= 0.0,
-        "invalid position_usd {position_usd}"
+        equity.is_finite() && equity > 0.0,
+        "invalid equity {equity}"
     );
+    ensure!(
+        full_target_pct.is_finite() && full_target_pct > 0.0 && full_target_pct <= 100.0,
+        "invalid full_target_pct {full_target_pct}"
+    );
+    ensure!(
+        core_ratio_pct.is_finite() && (0.0..=100.0).contains(&core_ratio_pct),
+        "invalid core_ratio_pct {core_ratio_pct}"
+    );
+    ensure!(
+        remaining_bp.is_finite() && *remaining_bp >= 0.0,
+        "invalid remaining_bp {remaining_bp}"
+    );
+
     let price = *closes.last().context("missing crypto closes")?;
     ensure!(
         price.is_finite() && price > 0.0,
@@ -231,51 +340,64 @@ pub fn evaluate_crypto_sma(
     let sma_short = sma(closes, short_period)?;
     let sma_long = sma(closes, long_period)?;
 
-    let (signal, action) = if sma_short > sma_long {
-        if position_usd < 1.0 {
-            let amount = max_order_usd.min(cash);
-            if amount >= 1.0 {
-                (
-                    CryptoSignal::Buy,
-                    Some(CryptoOrderPlan {
-                        side: OrderSide::Buy,
-                        amount_usd: amount,
-                        size: OrderSize::Notional(amount),
-                    }),
-                )
-            } else {
-                (CryptoSignal::Hold, None)
+    let effective_target_pct = if sma_short > sma_long {
+        full_target_pct
+    } else {
+        full_target_pct * (core_ratio_pct / 100.0)
+    };
+
+    let current_usd = pos.map(|p| p.market_value).unwrap_or(0.0).max(0.0);
+    let current_pct = (current_usd / equity) * 100.0;
+
+    let (signal, action) = if has_open_order {
+        (CryptoSignal::Hold, None)
+    } else if let Some(candidate) = plan_single_target(
+        symbol,
+        effective_target_pct,
+        equity,
+        pos,
+        threshold_pct,
+        max_order_usd,
+    ) {
+        let min_usd = min_order_usd(equity, max_order_usd);
+        match candidate.side {
+            OrderSide::Buy => {
+                let bounded = candidate.amount_usd.min(*remaining_bp);
+                if bounded >= min_usd {
+                    *remaining_bp -= bounded;
+                    (
+                        CryptoSignal::Buy,
+                        Some(CryptoOrderPlan {
+                            side: OrderSide::Buy,
+                            amount_usd: bounded,
+                            size: OrderSize::Notional(bounded),
+                        }),
+                    )
+                } else {
+                    (CryptoSignal::Hold, None)
+                }
             }
-        } else {
-            (CryptoSignal::Hold, None)
-        }
-    } else if sma_short < sma_long {
-        if position_usd >= 1.0 {
-            let amount = position_usd.min(max_order_usd);
-            let size = if position_usd <= max_order_usd && !position_qty.trim().is_empty() {
-                OrderSize::Qty(position_qty.to_string())
-            } else {
-                OrderSize::Notional(amount)
-            };
-            (
+            OrderSide::Sell => (
                 CryptoSignal::Sell,
                 Some(CryptoOrderPlan {
                     side: OrderSide::Sell,
-                    amount_usd: amount,
-                    size,
+                    amount_usd: candidate.amount_usd,
+                    size: candidate.size,
                 }),
-            )
-        } else {
-            (CryptoSignal::Hold, None)
+            ),
         }
     } else {
         (CryptoSignal::Hold, None)
     };
 
     Ok(SmaSignalReport {
+        symbol: symbol.to_string(),
         price,
         sma_short,
         sma_long,
+        full_target_pct,
+        effective_target_pct,
+        current_pct,
         signal,
         action,
     })
@@ -296,11 +418,21 @@ fn build_position_map(positions: &[Position]) -> HashMap<String, PositionSnapsho
     map
 }
 
+fn build_open_order_symbols(open_orders: &[Order]) -> HashSet<String> {
+    open_orders
+        .iter()
+        .map(|o| normalize_symbol(&o.symbol))
+        .collect()
+}
+
 async fn run_equities_rebalance(
     api: &Alpaca,
     account: &Account,
     clock: &Clock,
     pos_map: &HashMap<String, PositionSnapshot>,
+    open_order_symbols: &HashSet<String>,
+    spendable_bp: &mut f64,
+    bucket: i64,
 ) -> Result<Vec<AcceptedOrder>> {
     let cfg = api.config();
     if !clock.is_open {
@@ -333,12 +465,12 @@ async fn run_equities_rebalance(
     }
 
     let equity = account.equity.parse::<f64>()?;
-    let cash = account.cash.parse::<f64>()?;
     let candidates = plan_rebalance(
         equity,
-        cash,
+        *spendable_bp,
         &cfg.equity_targets,
         pos_map,
+        open_order_symbols,
         cfg.rebalance_threshold_pct,
         cfg.max,
     )?;
@@ -351,7 +483,6 @@ async fn run_equities_rebalance(
         return Ok(Vec::new());
     }
 
-    let market_date = clock.timestamp.date_naive();
     let mut accepted = Vec::new();
     for c in candidates {
         let allowed = risk_order(
@@ -363,10 +494,10 @@ async fn run_equities_rebalance(
             c.side == OrderSide::Buy,
         )?;
         let client_order_id = format!(
-            "rebalance-{}-{}-{}",
+            "eq-{}-{}-b{}",
             c.symbol.to_ascii_lowercase(),
             c.side.as_str(),
-            market_date
+            bucket
         );
         tracing::info!(
             %client_order_id,
@@ -393,6 +524,9 @@ async fn run_equities_rebalance(
             })
             .await?
         {
+            if c.side == OrderSide::Buy {
+                *spendable_bp = (*spendable_bp - c.amount_usd).max(0.0);
+            }
             accepted.push(AcceptedOrder {
                 symbol: c.symbol,
                 side: c.side,
@@ -403,202 +537,262 @@ async fn run_equities_rebalance(
     Ok(accepted)
 }
 
-struct CryptoCheck {
+struct CryptoEvaluation {
     report: SmaSignalReport,
-    latest_bar_time: DateTime<FixedOffset>,
     norm_sym: String,
 }
 
-async fn check_crypto_sma(
+async fn check_crypto_targets(
     api: &Alpaca,
     account: &Account,
     pos_map: &HashMap<String, PositionSnapshot>,
-) -> Result<Option<CryptoCheck>> {
+    open_order_symbols: &HashSet<String>,
+    spendable_bp: f64,
+) -> Result<Vec<CryptoEvaluation>> {
     let cfg = api.config();
     if !cfg.enable_crypto {
         tracing::info!("crypto module disabled (ENABLE_CRYPTO=false)");
-        return Ok(None);
+        return Ok(Vec::new());
     }
 
+    let equity = account.equity.parse::<f64>()?;
+    let mut remaining_bp = spendable_bp;
     let hours_back = (cfg.crypto_sma_long as i64) + 24;
-    let bars = api.get_crypto_bars(&cfg.crypto_symbol, hours_back).await?;
-    let latest_bar = bars.last().context("missing latest crypto bar")?;
-    let bar_age_secs = (Utc::now() - latest_bar.t.with_timezone(&Utc)).num_seconds();
-    if bar_age_secs > 7200 {
-        tracing::warn!(
-            symbol = %cfg.crypto_symbol,
+    let mut evals = Vec::with_capacity(cfg.crypto_targets.len());
+
+    for target in &cfg.crypto_targets {
+        let bars = api.get_crypto_bars(&target.symbol, hours_back).await?;
+        let latest_bar = bars.last().context("missing latest crypto bar")?;
+        let bar_age_secs = (Utc::now() - latest_bar.t.with_timezone(&Utc)).num_seconds();
+        if bar_age_secs > 7200 {
+            tracing::warn!(
+                symbol = %target.symbol,
+                bar_time = %latest_bar.t,
+                bar_age_secs,
+                "latest crypto hourly bar is older than 2 hours"
+            );
+        }
+
+        let closes: Vec<f64> = bars.iter().map(|b| b.c).collect();
+        let norm_sym = normalize_symbol(&target.symbol);
+        let pos = pos_map.get(&norm_sym);
+        let has_open_order = open_order_symbols.contains(&norm_sym);
+
+        let report = evaluate_crypto_target(
+            &target.symbol,
+            &closes,
+            cfg.crypto_sma_short,
+            cfg.crypto_sma_long,
+            target.weight_pct,
+            cfg.crypto_base_allocation_pct,
+            equity,
+            pos,
+            has_open_order,
+            cfg.rebalance_threshold_pct,
+            cfg.max,
+            &mut remaining_bp,
+        )?;
+
+        let pos_usd = pos.map(|p| p.market_value).unwrap_or(0.0);
+        let pos_qty = pos.map(|p| p.qty.as_str()).unwrap_or("0");
+        tracing::info!(
+            symbol = %target.symbol,
+            price = format_args!("{:.2}", report.price),
             bar_time = %latest_bar.t,
-            bar_age_secs,
-            "latest crypto hourly bar is older than 2 hours"
+            sma_short = format_args!("{:.2}", report.sma_short),
+            sma_long = format_args!("{:.2}", report.sma_long),
+            short_period = cfg.crypto_sma_short,
+            long_period = cfg.crypto_sma_long,
+            full_target_pct = format_args!("{:.1}", report.full_target_pct),
+            effective_target_pct = format_args!("{:.1}", report.effective_target_pct),
+            current_pct = format_args!("{:.2}", report.current_pct),
+            signal = report.signal.as_str(),
+            position_qty = pos_qty,
+            position_usd = format_args!("{:.2}", pos_usd),
+            has_open_order,
+            dry_run = cfg.dry,
+            "crypto 7x24 check"
         );
+
+        evals.push(CryptoEvaluation { report, norm_sym });
     }
 
-    let closes: Vec<f64> = bars.iter().map(|b| b.c).collect();
-    let norm_sym = normalize_symbol(&cfg.crypto_symbol);
-    let pos = pos_map.get(&norm_sym);
-    let pos_usd = pos.map(|p| p.market_value).unwrap_or(0.0).max(0.0);
-    let pos_qty = pos.map(|p| p.qty.as_str()).unwrap_or("0");
-    let cash = account.cash.parse::<f64>()?;
-
-    let report = evaluate_crypto_sma(
-        &closes,
-        cfg.crypto_sma_short,
-        cfg.crypto_sma_long,
-        pos_usd,
-        pos_qty,
-        cfg.max,
-        cash,
-    )?;
-
-    tracing::info!(
-        symbol = %cfg.crypto_symbol,
-        price = format_args!("{:.2}", report.price),
-        bar_time = %latest_bar.t,
-        sma_short = format_args!("{:.2}", report.sma_short),
-        sma_long = format_args!("{:.2}", report.sma_long),
-        short_period = cfg.crypto_sma_short,
-        long_period = cfg.crypto_sma_long,
-        signal = report.signal.as_str(),
-        position_qty = pos_qty,
-        position_usd = format_args!("{:.2}", pos_usd),
-        dry_run = cfg.dry,
-        "crypto 7x24 check"
-    );
-
-    Ok(Some(CryptoCheck {
-        report,
-        latest_bar_time: latest_bar.t,
-        norm_sym,
-    }))
+    Ok(evals)
 }
 
 async fn run_crypto_module(
     api: &Alpaca,
     account: &Account,
     pos_map: &HashMap<String, PositionSnapshot>,
-) -> Result<(Option<SmaSignalReport>, Option<AcceptedOrder>)> {
+    open_order_symbols: &HashSet<String>,
+    spendable_bp: f64,
+    bucket: i64,
+) -> Result<(Vec<SmaSignalReport>, Vec<AcceptedOrder>)> {
     let cfg = api.config();
-    let Some(check) = check_crypto_sma(api, account, pos_map).await? else {
-        return Ok((None, None));
-    };
+    let evals =
+        check_crypto_targets(api, account, pos_map, open_order_symbols, spendable_bp).await?;
 
-    let mut accepted = None;
-    if let Some(plan) = check.report.action.clone() {
-        let allowed = risk_order(
-            account,
-            true,
-            plan.amount_usd,
-            cfg.max,
-            cfg.loss,
-            plan.side == OrderSide::Buy,
-        )?;
-        let client_order_id = format!(
-            "crypto-{}-{}-{}",
-            check.norm_sym.to_ascii_lowercase(),
-            plan.side.as_str(),
-            check.latest_bar_time.format("%Y%m%dT%H")
-        );
-        tracing::info!(
-            %client_order_id,
-            symbol = %cfg.crypto_symbol,
-            side = plan.side.as_str(),
-            amount_usd = format_args!("{:.2}", plan.amount_usd),
-            allowed,
-            dry_run = cfg.dry,
-            "crypto order candidate"
-        );
-        if !cfg.dry
-            && allowed
-            && api
-                .submit_order(&PaperOrder {
-                    symbol: cfg.crypto_symbol.clone(),
+    let mut reports = Vec::with_capacity(evals.len());
+    let mut accepted = Vec::new();
+
+    for eval in evals {
+        if let Some(plan) = eval.report.action.clone() {
+            let allowed = risk_order(
+                account,
+                true,
+                plan.amount_usd,
+                cfg.max,
+                cfg.loss,
+                plan.side == OrderSide::Buy,
+            )?;
+            let client_order_id = format!(
+                "cr-{}-{}-b{}",
+                eval.norm_sym.to_ascii_lowercase(),
+                plan.side.as_str(),
+                bucket
+            );
+            tracing::info!(
+                %client_order_id,
+                symbol = %eval.report.symbol,
+                side = plan.side.as_str(),
+                amount_usd = format_args!("{:.2}", plan.amount_usd),
+                effective_target_pct = format_args!("{:.1}", eval.report.effective_target_pct),
+                current_pct = format_args!("{:.2}", eval.report.current_pct),
+                allowed,
+                dry_run = cfg.dry,
+                "crypto order candidate"
+            );
+            if !cfg.dry
+                && allowed
+                && api
+                    .submit_order(&PaperOrder {
+                        symbol: eval.report.symbol.clone(),
+                        side: plan.side,
+                        size: plan.size,
+                        time_in_force: "gtc",
+                        client_order_id,
+                    })
+                    .await?
+            {
+                accepted.push(AcceptedOrder {
+                    symbol: eval.report.symbol.clone(),
                     side: plan.side,
-                    size: plan.size,
-                    time_in_force: "gtc",
-                    client_order_id,
-                })
-                .await?
-        {
-            accepted = Some(AcceptedOrder {
-                symbol: cfg.crypto_symbol.clone(),
-                side: plan.side,
-                amount_usd: plan.amount_usd,
-            });
+                    amount_usd: plan.amount_usd,
+                });
+            }
         }
+        reports.push(eval.report);
     }
-    Ok((Some(check.report), accepted))
+
+    Ok((reports, accepted))
 }
 
 pub async fn cycle(api: &Alpaca, check: bool) -> Result<CycleOutcome> {
-    let (account, clock, positions) =
-        tokio::try_join!(api.get_account(), api.get_clock(), api.list_positions())?;
+    let (account, clock, positions, open_orders) = tokio::try_join!(
+        api.get_account(),
+        api.get_clock(),
+        api.list_positions(),
+        api.list_open_orders(),
+    )?;
+    let cfg = api.config();
+    let mut spendable_bp = effective_spendable_buying_power(&account, cfg.buying_power_buffer_pct)?;
     tracing::info!(
         status = %account.status,
         equity = %account.equity,
         cash = %account.cash,
+        spendable_bp = format_args!("{:.2}", spendable_bp),
         market_open = clock.is_open,
         positions = positions.len(),
-        dry_run = api.config().dry
+        open_orders = open_orders.len(),
+        dry_run = cfg.dry
     );
     if check {
         return Ok(CycleOutcome {
             account,
             clock,
             positions,
-            crypto_report: None,
+            crypto_reports: Vec::new(),
             accepted_orders: Vec::new(),
         });
     }
 
     let pos_map = build_position_map(&positions);
-    let eq_res = run_equities_rebalance(api, &account, &clock, &pos_map).await;
+    let open_order_symbols = build_open_order_symbols(&open_orders);
+    let bucket = order_bucket(Utc::now(), cfg.interval);
+
+    let eq_res = run_equities_rebalance(
+        api,
+        &account,
+        &clock,
+        &pos_map,
+        &open_order_symbols,
+        &mut spendable_bp,
+        bucket,
+    )
+    .await;
     if let Err(ref err) = eq_res {
         tracing::error!(module = "equities", %err);
     }
-    let crypto_res = run_crypto_module(api, &account, &pos_map).await;
+
+    let crypto_res = run_crypto_module(
+        api,
+        &account,
+        &pos_map,
+        &open_order_symbols,
+        spendable_bp,
+        bucket,
+    )
+    .await;
     if let Err(ref err) = crypto_res {
         tracing::error!(module = "crypto", %err);
     }
+
     let mut accepted_orders = eq_res?;
-    let (crypto_report, crypto_order) = crypto_res?;
-    if let Some(ord) = crypto_order {
-        accepted_orders.push(ord);
-    }
+    let (crypto_reports, crypto_orders) = crypto_res?;
+    accepted_orders.extend(crypto_orders);
     Ok(CycleOutcome {
         account,
         clock,
         positions,
-        crypto_report,
+        crypto_reports,
         accepted_orders,
     })
 }
 
 pub async fn notify_lark_snapshot(api: &Alpaca, lark: &LarkClient) -> Result<()> {
     ensure!(lark.is_enabled(), "LARK_WEBHOOK_URL is not configured");
-    let (account, clock, positions, orders) = tokio::try_join!(
+    let (account, clock, positions, orders, open_orders) = tokio::try_join!(
         api.get_account(),
         api.get_clock(),
         api.list_positions(),
         api.list_orders(5),
+        api.list_open_orders(),
     )?;
-    let pos_map = build_position_map(&positions);
-    let crypto_report = check_crypto_sma(api, &account, &pos_map)
-        .await?
-        .map(|c| c.report);
-
     let cfg = api.config();
+    let pos_map = build_position_map(&positions);
+    let open_order_symbols = build_open_order_symbols(&open_orders);
+    let spendable_bp = effective_spendable_buying_power(&account, cfg.buying_power_buffer_pct)?;
+    let crypto_reports: Vec<SmaSignalReport> =
+        check_crypto_targets(api, &account, &pos_map, &open_order_symbols, spendable_bp)
+            .await?
+            .into_iter()
+            .map(|e| e.report)
+            .collect();
+
     let report = LarkReport {
         title: "Alpaca Paper 策略巡检报告",
         level: CardLevel::Summary,
         dry_run: cfg.dry,
-        crypto_symbol: &cfg.crypto_symbol,
+        equity_targets: &cfg.equity_targets,
+        crypto_targets: &cfg.crypto_targets,
         sma_short_period: cfg.crypto_sma_short,
         sma_long_period: cfg.crypto_sma_long,
+        crypto_base_allocation_pct: cfg.crypto_base_allocation_pct,
         account: Some(&account),
         clock: Some(&clock),
         positions: &positions,
         orders: &orders,
-        crypto_report: crypto_report.as_ref(),
+        crypto_reports: &crypto_reports,
         event_note: None,
     };
     lark.send_report(&report).await?;
@@ -627,14 +821,16 @@ pub async fn send_daemon_lark_report(
         title,
         level,
         dry_run: cfg.dry,
-        crypto_symbol: &cfg.crypto_symbol,
+        equity_targets: &cfg.equity_targets,
+        crypto_targets: &cfg.crypto_targets,
         sma_short_period: cfg.crypto_sma_short,
         sma_long_period: cfg.crypto_sma_long,
+        crypto_base_allocation_pct: cfg.crypto_base_allocation_pct,
         account: outcome.map(|o| &o.account),
         clock: outcome.map(|o| &o.clock),
         positions: outcome.map(|o| o.positions.as_slice()).unwrap_or(&[]),
         orders: &orders,
-        crypto_report: outcome.and_then(|o| o.crypto_report.as_ref()),
+        crypto_reports: outcome.map(|o| o.crypto_reports.as_slice()).unwrap_or(&[]),
         event_note,
     };
     lark.send_report(&report).await
@@ -649,24 +845,26 @@ mod tests {
             equity: "100".into(),
             last_equity: "100".into(),
             cash: "10".into(),
+            buying_power: None,
+            non_marginable_buying_power: None,
             trading_blocked: false,
             status: "ACTIVE".into(),
         }
     }
 
-    fn default_targets() -> Vec<TargetWeight> {
+    fn balanced_equity_targets() -> Vec<TargetWeight> {
         vec![
             TargetWeight {
-                symbol: "SGOV".into(),
-                weight_pct: 70.0,
-            },
-            TargetWeight {
                 symbol: "SPY".into(),
-                weight_pct: 20.0,
+                weight_pct: 35.0,
             },
             TargetWeight {
                 symbol: "QQQ".into(),
-                weight_pct: 10.0,
+                weight_pct: 25.0,
+            },
+            TargetWeight {
+                symbol: "SGOV".into(),
+                weight_pct: 15.0,
             },
         ]
     }
@@ -689,6 +887,14 @@ mod tests {
         assert!(!risk_order(&a, true, 11., 10., 5., false).unwrap());
         a.equity = "94".into();
         assert!(!risk_order(&a, true, 5., 10., 5., false).unwrap());
+
+        // Insufficient non_marginable_buying_power blocks buy even if cash is high
+        let mut bp_limited = account();
+        bp_limited.cash = "50000".into();
+        bp_limited.buying_power = Some("100000".into());
+        bp_limited.non_marginable_buying_power = Some("1000".into());
+        assert!(!risk_order(&bp_limited, true, 5000., 15000., 3000., true).unwrap());
+        assert!(risk_order(&bp_limited, true, 1000., 15000., 3000., true).unwrap());
     }
 
     #[test]
@@ -701,59 +907,145 @@ mod tests {
     }
 
     #[test]
-    fn rebalance_buys_underweight_capped_by_max_order_and_cash() {
-        let targets = default_targets();
-        let positions = HashMap::new();
-        let plan = plan_rebalance(1000.0, 60.0, &targets, &positions, 5.0, 25.0).unwrap();
-        assert_eq!(plan.len(), 3);
-        assert_eq!(plan[0].symbol, "SGOV");
-        assert_eq!(plan[0].side, OrderSide::Buy);
-        assert!((plan[0].amount_usd - 25.0).abs() < 1e-9);
-        assert_eq!(plan[1].symbol, "SPY");
-        assert!((plan[1].amount_usd - 25.0).abs() < 1e-9);
-        assert_eq!(plan[2].symbol, "QQQ");
-        // Remaining cash is 60 - 25 - 25 = 10
-        assert!((plan[2].amount_usd - 10.0).abs() < 1e-9);
+    fn spendable_buying_power_respects_non_marginable_bp_and_buffer() {
+        let a = Account {
+            equity: "100000".into(),
+            last_equity: "100000".into(),
+            cash: "100000".into(),
+            buying_power: Some("200000".into()),
+            non_marginable_buying_power: Some("98000".into()),
+            trading_blocked: false,
+            status: "ACTIVE".into(),
+        };
+        // min(100000, 200000, 98000) - 0.5% * 100000 = 98000 - 500 = 97500
+        let bp = effective_spendable_buying_power(&a, 0.5).unwrap();
+        assert!((bp - 97_500.0).abs() < 1e-6);
+
+        // Low cash leaves 0 after buffer rather than negative
+        let low = Account {
+            equity: "100000".into(),
+            last_equity: "100000".into(),
+            cash: "300".into(),
+            buying_power: Some("50000".into()),
+            non_marginable_buying_power: Some("300".into()),
+            trading_blocked: false,
+            status: "ACTIVE".into(),
+        };
+        assert!((effective_spendable_buying_power(&low, 0.5).unwrap() - 0.0).abs() < 1e-9);
     }
 
     #[test]
-    fn rebalance_skips_within_threshold_and_orders_sells_before_buys() {
-        let targets = default_targets();
+    fn rebalance_100k_equities_ramps_with_15k_cap_and_skips_open_orders() {
+        let targets = balanced_equity_targets();
         let mut positions = HashMap::new();
-        // Equity = 1000: SGOV=660 (-4% < 5% threshold -> skip), SPY=260 (+6% -> sell), QQQ=40 (-6% -> buy)
-        positions.insert(
-            "SGOV".into(),
-            PositionSnapshot {
-                qty: "6.6".into(),
-                market_value: 660.0,
-            },
-        );
+        let open = HashSet::new();
+
+        // Round 1: $0 held -> SPY 15k, QQQ 15k, SGOV 15k (all capped at $15k)
+        let r1 = plan_rebalance(
+            100_000.0, 99_500.0, &targets, &positions, &open, 2.0, 15_000.0,
+        )
+        .unwrap();
+        assert_eq!(r1.len(), 3);
+        assert_eq!(r1[0].symbol, "SPY");
+        assert!((r1[0].amount_usd - 15_000.0).abs() < 1e-6);
+        assert_eq!(r1[1].symbol, "QQQ");
+        assert!((r1[1].amount_usd - 15_000.0).abs() < 1e-6);
+        assert_eq!(r1[2].symbol, "SGOV");
+        assert!((r1[2].amount_usd - 15_000.0).abs() < 1e-6);
+
+        // Round 2: after fills -> SPY 15k/35k, QQQ 15k/25k, SGOV 15k/15k
         positions.insert(
             "SPY".into(),
             PositionSnapshot {
-                qty: "0.5".into(),
-                market_value: 260.0,
+                qty: "25".into(),
+                market_value: 15_000.0,
             },
         );
         positions.insert(
             "QQQ".into(),
             PositionSnapshot {
-                qty: "0.1".into(),
-                market_value: 40.0,
+                qty: "28".into(),
+                market_value: 15_000.0,
             },
         );
-        let plan = plan_rebalance(1000.0, 40.0, &targets, &positions, 5.0, 25.0).unwrap();
+        positions.insert(
+            "SGOV".into(),
+            PositionSnapshot {
+                qty: "149".into(),
+                market_value: 15_000.0,
+            },
+        );
+        let r2 = plan_rebalance(
+            100_000.0, 54_500.0, &targets, &positions, &open, 2.0, 15_000.0,
+        )
+        .unwrap();
+        assert_eq!(r2.len(), 2);
+        assert_eq!(r2[0].symbol, "SPY");
+        assert!((r2[0].amount_usd - 15_000.0).abs() < 1e-6);
+        assert_eq!(r2[1].symbol, "QQQ");
+        assert!((r2[1].amount_usd - 10_000.0).abs() < 1e-6);
+
+        // Round 3: SPY 30k/35k, QQQ 25k/25k -> SPY buys remaining $5k
+        positions.get_mut("SPY").unwrap().market_value = 30_000.0;
+        positions.get_mut("QQQ").unwrap().market_value = 25_000.0;
+        let r3 = plan_rebalance(
+            100_000.0, 29_500.0, &targets, &positions, &open, 2.0, 15_000.0,
+        )
+        .unwrap();
+        assert_eq!(r3.len(), 1);
+        assert_eq!(r3[0].symbol, "SPY");
+        assert!((r3[0].amount_usd - 5_000.0).abs() < 1e-6);
+
+        // If SPY has an open order in flight, skip SPY
+        let mut open_spy = HashSet::new();
+        open_spy.insert("SPY".into());
+        let r3_open = plan_rebalance(
+            100_000.0, 29_500.0, &targets, &positions, &open_spy, 2.0, 15_000.0,
+        )
+        .unwrap();
+        assert!(r3_open.is_empty());
+    }
+
+    #[test]
+    fn rebalance_skips_within_threshold_and_orders_sells_before_buys() {
+        let targets = balanced_equity_targets();
+        let open = HashSet::new();
+        let mut positions = HashMap::new();
+        // Equity = 1000: SPY=340 (-1% < 2% -> skip), QQQ=300 (+5% -> sell), SGOV=100 (-5% -> buy)
+        positions.insert(
+            "SPY".into(),
+            PositionSnapshot {
+                qty: "0.6".into(),
+                market_value: 340.0,
+            },
+        );
+        positions.insert(
+            "QQQ".into(),
+            PositionSnapshot {
+                qty: "0.6".into(),
+                market_value: 300.0,
+            },
+        );
+        positions.insert(
+            "SGOV".into(),
+            PositionSnapshot {
+                qty: "1.0".into(),
+                market_value: 100.0,
+            },
+        );
+        let plan = plan_rebalance(1000.0, 260.0, &targets, &positions, &open, 2.0, 25.0).unwrap();
         assert_eq!(plan.len(), 2);
-        assert_eq!(plan[0].symbol, "SPY");
+        assert_eq!(plan[0].symbol, "QQQ");
         assert_eq!(plan[0].side, OrderSide::Sell);
         assert_eq!(plan[0].size, OrderSize::Notional(25.0));
-        assert_eq!(plan[1].symbol, "QQQ");
+        assert_eq!(plan[1].symbol, "SGOV");
         assert_eq!(plan[1].side, OrderSide::Buy);
         assert_eq!(plan[1].size, OrderSize::Notional(25.0));
     }
 
     #[test]
     fn rebalance_partial_and_full_overweight_sell() {
+        let open = HashSet::new();
         let mut positions = HashMap::new();
         let partial_targets = vec![
             TargetWeight {
@@ -779,12 +1071,12 @@ mod tests {
                 market_value: 20.0,
             },
         );
-        let plan = plan_rebalance(100.0, 0.0, &partial_targets, &positions, 5.0, 25.0).unwrap();
+        let plan =
+            plan_rebalance(100.0, 0.0, &partial_targets, &positions, &open, 5.0, 25.0).unwrap();
         assert_eq!(plan.len(), 1);
         assert_eq!(plan[0].side, OrderSide::Sell);
         assert_eq!(plan[0].size, OrderSize::Notional(10.0));
 
-        // When target_usd <= 0.01 and current_usd <= max_order_usd, full close uses Qty
         let tiny_targets = vec![
             TargetWeight {
                 symbol: "SGOV".into(),
@@ -795,62 +1087,246 @@ mod tests {
                 weight_pct: 0.01,
             },
         ];
-        let full_plan = plan_rebalance(100.0, 0.0, &tiny_targets, &positions, 5.0, 25.0).unwrap();
+        let full_plan =
+            plan_rebalance(100.0, 0.0, &tiny_targets, &positions, &open, 5.0, 25.0).unwrap();
         assert_eq!(full_plan.len(), 1);
         assert_eq!(full_plan[0].side, OrderSide::Sell);
         assert_eq!(full_plan[0].size, OrderSize::Qty("0.05".into()));
     }
 
     #[test]
-    fn crypto_sma_signals_buy_hold_sell() {
-        // Rising prices: SMA12 > SMA48
+    fn crypto_core_plus_trend_avoids_idle_cash_and_rebalances_across_regimes() {
         let rising: Vec<f64> = (1..=60).map(|i| 100.0 + i as f64).collect();
-        let buy_report = evaluate_crypto_sma(&rising, 12, 48, 0.0, "0", 25.0, 100.0).unwrap();
-        assert_eq!(buy_report.signal, CryptoSignal::Buy);
-        assert!(buy_report.sma_short > buy_report.sma_long);
+        let falling: Vec<f64> = (1..=60).map(|i| 200.0 - i as f64).collect();
+        let mut remaining_bp = 99_500.0;
+
+        // 1. Bearish SMA12 < SMA48 with $0 held -> builds 60% core position (BTC 15% * 60% = 9% = $9,000)
+        let bear_entry = evaluate_crypto_target(
+            "BTC/USD",
+            &falling,
+            12,
+            48,
+            15.0,
+            60.0,
+            100_000.0,
+            None,
+            false,
+            2.0,
+            15_000.0,
+            &mut remaining_bp,
+        )
+        .unwrap();
+        assert!((bear_entry.effective_target_pct - 9.0).abs() < 1e-9);
+        assert_eq!(bear_entry.signal, CryptoSignal::Buy);
         assert_eq!(
-            buy_report.action,
+            bear_entry.action,
             Some(CryptoOrderPlan {
                 side: OrderSide::Buy,
-                amount_usd: 25.0,
-                size: OrderSize::Notional(25.0),
+                amount_usd: 9_000.0,
+                size: OrderSize::Notional(9_000.0),
+            })
+        );
+        assert!((remaining_bp - 90_500.0).abs() < 1e-6);
+
+        // 2. Bearish SMA12 < SMA48 when core 9% ($9,000) already held -> Hold
+        let core_pos = PositionSnapshot {
+            qty: "0.2".into(),
+            market_value: 9_000.0,
+        };
+        let bear_hold = evaluate_crypto_target(
+            "BTC/USD",
+            &falling,
+            12,
+            48,
+            15.0,
+            60.0,
+            100_000.0,
+            Some(&core_pos),
+            false,
+            2.0,
+            15_000.0,
+            &mut remaining_bp,
+        )
+        .unwrap();
+        assert_eq!(bear_hold.signal, CryptoSignal::Hold);
+        assert!(bear_hold.action.is_none());
+
+        // 3. Trend turns bullish (SMA12 > SMA48) while holding 9% -> adds 6% ($6,000) to reach full 15%
+        let bull_add = evaluate_crypto_target(
+            "BTC/USD",
+            &rising,
+            12,
+            48,
+            15.0,
+            60.0,
+            100_000.0,
+            Some(&core_pos),
+            false,
+            2.0,
+            15_000.0,
+            &mut remaining_bp,
+        )
+        .unwrap();
+        assert!((bull_add.effective_target_pct - 15.0).abs() < 1e-9);
+        assert_eq!(bull_add.signal, CryptoSignal::Buy);
+        assert_eq!(
+            bull_add.action,
+            Some(CryptoOrderPlan {
+                side: OrderSide::Buy,
+                amount_usd: 6_000.0,
+                size: OrderSize::Notional(6_000.0),
             })
         );
 
-        // Already holding when SMA12 > SMA48 -> Hold
-        let hold_report =
-            evaluate_crypto_sma(&rising, 12, 48, 25.0, "0.0005", 25.0, 100.0).unwrap();
-        assert_eq!(hold_report.signal, CryptoSignal::Hold);
-        assert!(hold_report.action.is_none());
-
-        // Falling prices: SMA12 < SMA48 when holding -> Sell
-        let falling: Vec<f64> = (1..=60).map(|i| 200.0 - i as f64).collect();
-        let sell_report =
-            evaluate_crypto_sma(&falling, 12, 48, 20.0, "0.0004", 25.0, 100.0).unwrap();
-        assert_eq!(sell_report.signal, CryptoSignal::Sell);
-        assert!(sell_report.sma_short < sell_report.sma_long);
+        // 4. Trend turns bearish while holding full 15% ($15,000) -> trims $6,000 back to 9% core (never exits to 0!)
+        let full_pos = PositionSnapshot {
+            qty: "0.33".into(),
+            market_value: 15_000.0,
+        };
+        let bull_to_bear = evaluate_crypto_target(
+            "BTC/USD",
+            &falling,
+            12,
+            48,
+            15.0,
+            60.0,
+            100_000.0,
+            Some(&full_pos),
+            false,
+            2.0,
+            15_000.0,
+            &mut remaining_bp,
+        )
+        .unwrap();
+        assert!((bull_to_bear.effective_target_pct - 9.0).abs() < 1e-9);
+        assert_eq!(bull_to_bear.signal, CryptoSignal::Sell);
         assert_eq!(
-            sell_report.action,
+            bull_to_bear.action,
             Some(CryptoOrderPlan {
                 side: OrderSide::Sell,
-                amount_usd: 20.0,
-                size: OrderSize::Qty("0.0004".into()),
+                amount_usd: 6_000.0,
+                size: OrderSize::Notional(6_000.0),
             })
         );
 
-        // Falling prices when flat -> Hold
-        let flat_bear = evaluate_crypto_sma(&falling, 12, 48, 0.0, "0", 25.0, 100.0).unwrap();
-        assert_eq!(flat_bear.signal, CryptoSignal::Hold);
-        assert!(flat_bear.action.is_none());
+        // 5. ETH/USD (10% full -> 6% core): 4% delta triggers cleanly with 2% threshold
+        let eth_core = PositionSnapshot {
+            qty: "2.0".into(),
+            market_value: 6_000.0,
+        };
+        let eth_bull = evaluate_crypto_target(
+            "ETH/USD",
+            &rising,
+            12,
+            48,
+            10.0,
+            60.0,
+            100_000.0,
+            Some(&eth_core),
+            false,
+            2.0,
+            15_000.0,
+            &mut remaining_bp,
+        )
+        .unwrap();
+        assert_eq!(eth_bull.signal, CryptoSignal::Buy);
+        assert_eq!(
+            eth_bull.action,
+            Some(CryptoOrderPlan {
+                side: OrderSide::Buy,
+                amount_usd: 4_000.0,
+                size: OrderSize::Notional(4_000.0),
+            })
+        );
+    }
+
+    #[test]
+    fn crypto_multi_symbol_respects_buying_power_and_open_orders() {
+        let rising: Vec<f64> = (1..=60).map(|i| 100.0 + i as f64).collect();
+        let mut remaining_bp = 20_000.0;
+
+        // BTC wants 15% ($15,000), leaves $5,000 for ETH (wants $10,000)
+        let btc = evaluate_crypto_target(
+            "BTC/USD",
+            &rising,
+            12,
+            48,
+            15.0,
+            60.0,
+            100_000.0,
+            None,
+            false,
+            2.0,
+            15_000.0,
+            &mut remaining_bp,
+        )
+        .unwrap();
+        assert_eq!(btc.action.as_ref().unwrap().amount_usd, 15_000.0);
+        assert!((remaining_bp - 5_000.0).abs() < 1e-6);
+
+        let eth = evaluate_crypto_target(
+            "ETH/USD",
+            &rising,
+            12,
+            48,
+            10.0,
+            60.0,
+            100_000.0,
+            None,
+            false,
+            2.0,
+            15_000.0,
+            &mut remaining_bp,
+        )
+        .unwrap();
+        assert_eq!(eth.action.as_ref().unwrap().amount_usd, 5_000.0);
+        assert!((remaining_bp - 0.0).abs() < 1e-6);
+
+        // Open order prevents duplicate submission
+        let mut bp2 = 50_000.0;
+        let blocked = evaluate_crypto_target(
+            "BTC/USD", &rising, 12, 48, 15.0, 60.0, 100_000.0, None, true, 2.0, 15_000.0, &mut bp2,
+        )
+        .unwrap();
+        assert_eq!(blocked.signal, CryptoSignal::Hold);
+        assert!(blocked.action.is_none());
     }
 
     #[test]
     fn crypto_sma_rejects_short_history_or_bad_prices() {
         let too_short = vec![100.0; 20];
-        assert!(evaluate_crypto_sma(&too_short, 12, 48, 0.0, "0", 25.0, 100.0).is_err());
+        let mut bp = 10_000.0;
+        assert!(
+            evaluate_crypto_target(
+                "BTC/USD", &too_short, 12, 48, 15.0, 60.0, 100_000.0, None, false, 2.0, 15_000.0,
+                &mut bp,
+            )
+            .is_err()
+        );
 
         let mut bad = vec![100.0; 50];
         bad[45] = f64::NAN;
-        assert!(evaluate_crypto_sma(&bad, 12, 48, 0.0, "0", 25.0, 100.0).is_err());
+        assert!(
+            evaluate_crypto_target(
+                "BTC/USD", &bad, 12, 48, 15.0, 60.0, 100_000.0, None, false, 2.0, 15_000.0,
+                &mut bp,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn order_bucket_stays_stable_within_interval_and_advances_next_cycle() {
+        let t0 = DateTime::parse_from_rfc3339("2026-12-21T14:30:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let t1 = DateTime::parse_from_rfc3339("2026-12-21T14:34:59Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let t2 = DateTime::parse_from_rfc3339("2026-12-21T14:35:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(order_bucket(t0, 300), order_bucket(t1, 300));
+        assert_eq!(order_bucket(t0, 300) + 1, order_bucket(t2, 300));
     }
 }
